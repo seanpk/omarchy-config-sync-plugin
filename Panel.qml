@@ -3467,6 +3467,9 @@ Panel {
     readonly property string bundleId: item ? String(item.itemId || "") : ""
     readonly property var bundleEntry: lazy ? root.bundleDiffCache[bundleId] : null
     readonly property bool hasDiff: preview !== "" || lazy
+    readonly property string itemKey: item ? String(item.kind || "f") + ":" + String(item.itemId || "") : ""
+    readonly property bool canAsk: !!(root.status && root.status.agent_available) && !!item
+      && ["f", "g", "l"].indexOf(String(item.kind || "")) >= 0
     // On a both-sides row, the picked choice's result replaces the plain diff.
     readonly property var choices: item ? item.choices : null
     readonly property string choiceKey: {
@@ -3494,21 +3497,43 @@ Panel {
       }
     }
 
-    Text {
-      visible: diffRoot.hasDiff
-      textFormat: Text.PlainText
-      text: (diffRoot.open ? "▼ Hide " : "▶ Show ")
-        + (diffRoot.showingChoice ? "what " + diffRoot.choices[diffRoot.choiceKey].label + " changes" : "diff")
-      color: root.accent
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.caption
-      font.bold: true
-      MouseArea {
-        anchors.fill: parent
-        cursorShape: Qt.PointingHandCursor
-        onClicked: {
-          diffRoot.open = !diffRoot.open
-          if (diffRoot.open && diffRoot.lazy) root.loadBundleDiff(diffRoot.bundleId)
+    Row {
+      spacing: Style.space(14)
+      visible: diffRoot.hasDiff || diffRoot.canAsk
+
+        Text {
+          visible: diffRoot.hasDiff
+          textFormat: Text.PlainText
+          text: (diffRoot.open ? "▼ Hide " : "▶ Show ")
+            + (diffRoot.showingChoice ? "what " + diffRoot.choices[diffRoot.choiceKey].label + " changes" : "diff")
+          color: root.accent
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+          MouseArea {
+            anchors.fill: parent
+            cursorShape: Qt.PointingHandCursor
+            onClicked: {
+              diffRoot.open = !diffRoot.open
+              if (diffRoot.open && diffRoot.lazy) root.loadBundleDiff(diffRoot.bundleId)
+            }
+          }
+        }
+
+      // Hands the row to Omarchy's default coding agent, read-only.
+      Text {
+        visible: diffRoot.canAsk
+        textFormat: Text.PlainText
+        text: "󰚩 Ask agent"
+        color: root.accent
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+        font.bold: true
+        MouseArea {
+          anchors.fill: parent
+          cursorShape: Qt.PointingHandCursor
+          enabled: !root.busy
+          onClicked: root.run(["ask-agent", diffRoot.itemKey])
         }
       }
     }

@@ -30,6 +30,8 @@ OMARCHY_CONFIG = Path("/home/gladimdim/Github/omarchy-config")
 DESKTOP_PROGRAMS = {
     "hyprctl",
     "omarchy",
+    "omarchy-agent",
+    "omarchy-agent-prompt",
     "omarchy-shell",
     cs.PLUGIN_TERMINAL_LAUNCHER,
     "uwsm-app",
@@ -4129,6 +4131,93 @@ class DiffLegendTests(unittest.TestCase):
             bindings = next(f for f in snap["diff"]["files"] if f["path"] == "hypr/bindings.lua")
             self.assertTrue(bindings["shortcuts_match"])
             self.assertIn("ones it does not read (an if block, o.bind_hold)", bindings["effect"])
+
+
+class AskAgentTests(unittest.TestCase):
+    """Ask agent opens Omarchy's default agent with a read-only question."""
+
+    def _ask(self, env: TempHome, key: str) -> str:
+        asked: list[str] = []
+        with patch.object(cs, "agent_available", return_value=True), patch.object(
+            cs, "launch_agent_prompt", side_effect=lambda prompt: asked.append(prompt) or ""
+        ):
+            out = cs.cmd_ask_agent(env.ctx, argparse_ns(args=[key]))
+        self.assertTrue(out["ok"], out)
+        self.assertIn("asked not to change anything", out["message"])
+        self.assertEqual(len(asked), 1)
+        self.assertIn("Do not edit, copy, commit, stash, checkout, or push anything", asked[0])
+        return asked[0]
+
+    def test_snapshot_says_whether_the_agent_launcher_exists(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            cs.cmd_connect(env.ctx, argparse_ns(args=[str(repo)]))
+            # The suite hides omarchy-agent-prompt, like every desktop program.
+            self.assertFalse(cs.cmd_snapshot(env.ctx, argparse_ns())["status"]["agent_available"])
+            with self.assertRaises(cs.SyncError):
+                cs.cmd_ask_agent(env.ctx, argparse_ns(args=["f:hypr/looknfeel.lua"]))
+
+    def test_file_row_question_names_both_copies_and_the_choice(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            connect_and_apply(env, repo)
+            write(env.ctx.config_hypr / "looknfeel.lua", "hl.decoration({ rounding = 12 })\n")
+            prompt = self._ask(env, "f:hypr/looknfeel.lua")
+            self.assertIn("hypr/looknfeel.lua as changed only on this machine", prompt)
+            self.assertIn(str(env.ctx.config_hypr / "looknfeel.lua"), prompt)
+            self.assertIn("hypr/looknfeel.lua", prompt.split("The repo's copy: ")[1])
+            self.assertIn("whether to Publish", prompt)
+
+    def test_folder_and_plugin_rows_get_their_own_questions(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            connect_and_apply(env, repo)
+            write(env.ctx.config_omarchy / "hooks" / "post-update.d" / "setup-agent.hook", "#!/bin/bash\necho changed\n")
+            folder = self._ask(env, "g:hooks:post-update.d")
+            self.assertIn("These files run as code", folder)
+            self.assertIn("setup-agent.hook", folder)
+
+            pid = "acme.weather"
+            plugin = make_git_plugin(env.ctx.config_plugins / pid, pid, "1.1.0", "https://github.com/acme/omarchy-weather.git")
+            question = self._ask(env, f"l:{pid}")
+            self.assertIn(str(plugin), question)
+            self.assertIn("on main", question)
+            self.assertIn("records the checkout's origin remote URL, commit and branch, and no other remote", question)
+
+    def _fake_launcher(self, env: TempHome, body: str) -> Path:
+        """A stand-in for omarchy-agent-prompt that never reaches the desktop."""
+        path = env.home / "fake-agent-prompt"
+        write(path, "#!/bin/bash\n" + body)
+        path.chmod(0o755)
+        return path
+
+    def test_launcher_error_is_shown_instead_of_opened(self) -> None:
+        with TempHome() as env:
+            fake = self._fake_launcher(
+                env, 'echo "Choose default agent with: omarchy default agent <name>" >&2\nexit 1\n'
+            )
+            with patch.object(cs, "AGENT_PROMPT_LAUNCHER", str(fake)):
+                self.assertEqual(
+                    cs.launch_agent_prompt("question"), "Choose default agent with: omarchy default agent <name>"
+                )
+
+    def test_launcher_that_starts_reports_no_problem_and_gets_the_prompt_as_one_argument(self) -> None:
+        with TempHome() as env:
+            seen = env.home / "seen"
+            fake = self._fake_launcher(env, f'printf "%s|%s" "$#" "$1" > "{seen}"\n')
+            with patch.object(cs, "AGENT_PROMPT_LAUNCHER", str(fake)):
+                self.assertEqual(cs.launch_agent_prompt("why; $(rm -rf ~) differ?"), "")
+            self.assertEqual(seen.read_text(), "1|why; $(rm -rf ~) differ?")
+
+    def test_unknown_rows_are_refused(self) -> None:
+        with TempHome() as env:
+            repo = make_config_repo(env.home / "cfg")
+            connect_and_apply(env, repo)
+            with patch.object(cs, "agent_available", return_value=True), patch.object(cs, "launch_agent_prompt") as launch:
+                for key in ("f:hypr/looknfeel.lua", "x:anything", "f:", "g:nope", "l:nobody.here"):
+                    with self.assertRaises(cs.SyncError, msg=key):
+                        cs.cmd_ask_agent(env.ctx, argparse_ns(args=[key]))
+                launch.assert_not_called()
 
 
 class StaleCloneTests(DivergedCloneTests):

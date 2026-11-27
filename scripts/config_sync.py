@@ -2120,6 +2120,169 @@ def launch_omarchy_terminal(command: str) -> bool:
     return True
 
 
+AGENT_PROMPT_LAUNCHER = "omarchy-agent-prompt"
+
+
+def agent_available() -> bool:
+    """Omarchy's `omarchy agent prompt`, which opens the default coding agent."""
+    return shutil.which(AGENT_PROMPT_LAUNCHER) is not None
+
+
+AGENT_LAUNCH_WAIT = 3.0
+
+
+def launch_agent_prompt(prompt: str) -> str:
+    """Open the user's default coding agent in a terminal with one question.
+
+    The prompt is a single argv entry: no shell sees it. The launcher exits at
+    once with a message when no default agent is set or it is not installed,
+    so the first seconds are watched and that message is returned. An empty
+    string means the launch went ahead.
+    """
+    launcher = shutil.which(AGENT_PROMPT_LAUNCHER)
+    if not launcher:
+        return "Omarchy's agent launcher is not installed here."
+    with tempfile.TemporaryFile() as err:
+        try:
+            proc = subprocess.Popen(
+                [launcher, prompt],
+                start_new_session=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                close_fds=True,
+            )
+        except OSError as exc:
+            return f"Could not run {AGENT_PROMPT_LAUNCHER}: {exc.strerror or exc}"
+        try:
+            code = proc.wait(timeout=AGENT_LAUNCH_WAIT)
+        except subprocess.TimeoutExpired:
+            return ""  # still running: the terminal is up
+        if code == 0:
+            return ""
+        err.seek(0)
+        lines = [line.strip() for line in err.read(4096).decode("utf-8", "replace").splitlines() if line.strip()]
+    return lines[-1] if lines else f"{AGENT_PROMPT_LAUNCHER} exited with status {code}."
+
+
+AGENT_RULES = (
+    "Only read files and run read-only git commands (log, show, diff). "
+    "Do not edit, copy, commit, stash, checkout, or push anything: I will make the choice in Config Sync."
+)
+
+STATUS_WORDS = {
+    "local": "changed only on this machine",
+    "added-local": "exists only on this machine",
+    "repo": "changed only in the repo",
+    "added-repo": "exists only in the repo",
+    "both": "changed on both this machine and the repo",
+    "differs": "different on the two sides, with no record of the last sync",
+}
+
+
+def agent_prompt_for_file(item: dict[str, Any], clone: Path) -> str:
+    status = item.get("status") or ""
+    lines = [
+        f"Omarchy Config Sync shows {item['path']} as {STATUS_WORDS.get(status, status)}.",
+        f"This machine's copy: {item['local_path']}" + ("" if item.get("local_exists") else " (missing)"),
+        f"The repo's copy: {item['repo_path']}" + ("" if item.get("repo_exists") else " (missing)"),
+        f"The repo is a git clone at {clone}.",
+    ]
+    if item.get("effect"):
+        lines.append(f"Config Sync's summary: {item['effect']}.")
+    if status == "both":
+        choices = [
+            "Keep local (Publish copies this machine's file into the repo)",
+            "Take repo (Apply copies the repo's file here)",
+        ]
+        if item.get("mergeable"):
+            merge = "Merge (combines both machines' edits"
+            if item.get("merge_overlaps"):
+                merge += f"; where both changed the same lines ({', '.join(item['merge_overlaps'])}) it keeps this machine's"
+            choices.append(merge + ")")
+        lines.append("My choices: " + ", ".join(choices[:-1]) + ", or " + choices[-1] + ".")
+        lines.append("Explain what differs, which differences change behavior, and what each choice would change on each side. Then say which you would pick and why.")
+    elif status in {"repo", "added-repo"}:
+        lines.append("My choice is whether to Apply, which copies the repo's file here. Explain what would change on this machine and whether anything would be lost.")
+    else:
+        lines.append("My choice is whether to Publish, which copies this machine's file into the repo. Explain what would change for my other machines and whether anything would be lost.")
+    lines.append(AGENT_RULES)
+    return "\n".join(lines)
+
+
+def agent_prompt_for_bundle(bundle: dict[str, Any], by_path: dict[str, dict[str, Any]], ctx: Context, clone: Path) -> str:
+    lines = [
+        f"Omarchy Config Sync shows the folder {bundle['name']} ({bundle['id']}) as {STATUS_WORDS.get(bundle['status'], bundle['status'])}.",
+        f"The repo is a git clone at {clone}. These files differ (this machine's copy, then the repo's):",
+    ]
+    for rel in bundle["files"][:MAX_BUNDLE_DIFF_FILES]:
+        item = by_path.get(rel)
+        if item:
+            lines.append(f"- {rel}: {item['local_path']} | {item['repo_path']}")
+    lines.append("These files run as code. Explain what each change does and whether it is safe to take on the other machine.")
+    lines.append(AGENT_RULES)
+    return "\n".join(lines)
+
+
+def agent_prompt_for_plugin(row: dict[str, Any], ctx: Context) -> str:
+    plugin_dir = ctx.config_plugins / row["id"]
+    lines = [
+        f"Omarchy Config Sync shows the git plugin {row['name']} ({row['id']}): {row['summary']}.",
+        f"This machine's checkout: {plugin_dir}" + (f", at {row['local_commit']}" if row.get("local_commit") else "")
+        + (f" on {row['local_branch']}" if row.get("local_branch") else ""),
+    ]
+    if row.get("repo_commit"):
+        lines.append(f"The repo's plugin list names {row['repo_commit']}" + (f" on {row['repo_branch']}" if row.get("repo_branch") else "") + ".")
+    if row.get("vendored"):
+        lines.append(f"The repo also has copied files for it under {configured_repo(ctx) / 'plugins' / row['id']}.")
+    if row.get("effect"):
+        lines.append(f"Config Sync's summary: {row['effect']}.")
+    lines.append(
+        "How the plugin list works: Publish records the checkout's origin remote URL, commit and branch, and no other "
+        "remote. Another machine installs from that URL with `omarchy plugin add`, then checks out the commit."
+    )
+    lines.append("Explain how the two versions differ in behavior and which one I should keep on both machines.")
+    lines.append(AGENT_RULES)
+    return "\n".join(lines)
+
+
+def cmd_ask_agent(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
+    """Open the default coding agent with a read-only question about one row.
+
+    The question is built from the snapshot, not from the panel, so a row id
+    can only name something Config Sync already shows.
+    """
+    key = args.args[0] if args.args else ""
+    kind, _, item_id = key.partition(":")
+    if kind not in {"f", "g", "l"} or not item_id:
+        raise SyncError("Pass a review row as f:<path>, g:<folder> or l:<plugin id>.")
+    if not agent_available():
+        raise SyncError("Omarchy's agent launcher is not installed here. Run: omarchy default agent")
+    state = load_state(ctx)
+    repo = configured_repo(ctx, state)
+    diff = annotate_diff(ctx, repo, state)
+    by_path = {f["path"]: f for f in diff["files"]}
+    if kind == "f":
+        item = by_path.get(item_id)
+        if not item or item["status"] in {"identical", "machine"}:
+            raise SyncError(f"No pending change for {item_id}.")
+        prompt, label = agent_prompt_for_file(item, repo), item_id
+    elif kind == "g":
+        bundle = next((b for b in file_bundles(diff["files"]) if b["id"] == item_id), None)
+        if not bundle:
+            raise SyncError(f"No pending changes in {item_id}.")
+        prompt, label = agent_prompt_for_bundle(bundle, by_path, ctx, repo), bundle["name"]
+    else:
+        row = next((r for r in diff.get("plugin_list") or [] if r["id"] == item_id), None)
+        if not row:
+            raise SyncError(f"No pending change for the plugin {item_id}.")
+        prompt, label = agent_prompt_for_plugin(row, ctx), row["name"]
+    problem = launch_agent_prompt(prompt)
+    if problem:
+        raise SyncError(f"The agent did not open: {problem}")
+    return ok({"message": f"Opened your coding agent with a question about {label}. It is asked not to change anything."})
+
+
 def collect_inventory(ctx: Context, repo: Path) -> list[dict[str, Any]]:
     items: dict[str, dict[str, Any]] = {}
     if _tree_disk_usage(repo, MAX_REPO_DISK_BYTES) > MAX_REPO_DISK_BYTES:
@@ -4808,6 +4971,7 @@ def build_snapshot(ctx: Context, fetch: bool = False) -> dict[str, Any]:
         "hidden": state.get("hidden") or [],
         "hidden_count": len(state.get("hidden") or []),
         "plugin_version": PLUGIN_VERSION,
+        "agent_available": agent_available(),
     }
     return ok(
         {
@@ -6390,6 +6554,7 @@ def build_parser() -> argparse.ArgumentParser:
             "reinstall-plugin",
             "checkout-plugin",
             "bundle-diff",
+            "ask-agent",
         ],
     )
     parser.add_argument("args", nargs="*")
@@ -6451,6 +6616,8 @@ def dispatch(ctx: Context, args: argparse.Namespace) -> dict[str, Any]:
         return cmd_checkout_plugin(ctx, args)
     if command == "bundle-diff":
         return cmd_bundle_diff(ctx, args)
+    if command == "ask-agent":
+        return cmd_ask_agent(ctx, args)
     raise SyncError(f"Unknown command: {command}")
 
 
